@@ -1,4 +1,8 @@
+import hashlib
+import io
 import json
+import shutil
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -25,9 +29,11 @@ if (MODEL_DIR / "model_config.json").exists():
 CLASSES = CONFIG["classes"]
 NAMA_MODEL = {"ViT-S/16": ("ViT.pt", "vit"), "ResNet50": ("ResNet50.pt", "resnet50")}
 
-# File model diunggah ke GitHub Releases. Biarkan "" jika file .pt ada di folder model.
-RILIS = "https://github.com/e1e123015nurazizah-tech/Klasifikasi-Jenis-Ikan/releases/download/v2.0"
+# File model diunggah ke GitHub Releases (repo harus public). Biarkan "" jika file .pt ada di folder model.
+RILIS = "https://github.com/e1e123015nurazizah-tech/finalcs_klasifikasi_jenis_ikan/releases/download/V1.0"
 MODEL_URL = {"ViT-S/16": f"{RILIS}/ViT.pt", "ResNet50": f"{RILIS}/ResNet50.pt"}
+UKURAN_MIN = 1_000_000  # file model di bawah 1 MB dianggap unduhan rusak
+KUNCI_MODEL = threading.Lock()  # model dipakai bersama semua sesi; hook attention tidak boleh bertabrakan
 
 
 def model_tersedia(nama):
@@ -37,11 +43,24 @@ def model_tersedia(nama):
 def jalur_model(nama):
     """Kembalikan path file model; unduh dulu dari MODEL_URL jika belum ada di disk."""
     path = MODEL_DIR / NAMA_MODEL[nama][0]
-    if not path.exists():
-        MODEL_DIR.mkdir(exist_ok=True)
-        sementara = path.with_suffix(".unduhan")
-        urllib.request.urlretrieve(MODEL_URL[nama], sementara)
+    if path.exists():
+        return path
+    url = MODEL_URL.get(nama)
+    if not url:
+        raise FileNotFoundError(f"{path.name} tidak ada di folder model dan MODEL_URL kosong.")
+    MODEL_DIR.mkdir(exist_ok=True)
+    sementara = path.with_suffix(".unduhan")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(sementara, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        if sementara.stat().st_size < UKURAN_MIN:
+            raise OSError("file hasil unduhan terlalu kecil, kemungkinan bukan file model")
         sementara.replace(path)
+    except Exception as e:
+        sementara.unlink(missing_ok=True)
+        raise RuntimeError(f"Gagal mengunduh {path.name} dari {url} ({e}). "
+                           "Pastikan repo public dan nama tag rilisnya benar.") from e
     return path
 
 
@@ -56,12 +75,18 @@ def resize_pad(img):
 # =====================================================================
 # Model
 # =====================================================================
-@st.cache_resource(show_spinner="Memuat model...")
+@st.cache_resource(show_spinner="Memuat model (unduhan pertama bisa agak lama)...")
 def muat_model(nama):
     ck = torch.load(jalur_model(nama), map_location="cpu", weights_only=True)
+    kurang = [k for k in ("arsitektur", "kelas", "bobot") if k not in ck]
+    if kurang:
+        raise KeyError(f"Checkpoint {nama} tidak punya key: {', '.join(kurang)}")
     model = timm.create_model(ck["arsitektur"], pretrained=False, num_classes=len(ck["kelas"]))
     model.load_state_dict(ck["bobot"])
-    info = {k: ck[k] for k in ("kelas", "mean", "std", "suhu")}
+    info = {"kelas": list(ck["kelas"]),
+            "mean": ck.get("mean", [0.485, 0.456, 0.406]),
+            "std": ck.get("std", [0.229, 0.224, 0.225]),
+            "suhu": float(ck.get("suhu", 1.0))}
     return model.float().eval(), info
 
 
@@ -73,28 +98,43 @@ def preprocess(img, info):
     return padded, to_tensor(padded).unsqueeze(0)
 
 
-def prediksi(nama, img):
+def kunci_foto(data):
+    return hashlib.sha1(data).hexdigest()
+
+
+# Hasil di-cache per (model, isi foto), jadi menggeser slider atau toggle tidak menjalankan ulang model.
+# Argumen berawalan _ tidak ikut di-hash.
+@st.cache_data(show_spinner=False, max_entries=256)
+def prediksi(nama, kunci, _img):
     """Probabilitas sesuai urutan CLASSES."""
     model, info = muat_model(nama)
-    _, x = preprocess(img, info)
-    with torch.no_grad():
+    _, x = preprocess(_img, info)
+    with KUNCI_MODEL, torch.inference_mode():
         p = torch.softmax(model(x) / info["suhu"], 1)[0].numpy()
     return np.array([p[info["kelas"].index(c)] for c in CLASSES])
 
 
-def attention_rollout(nama, img):
+@st.cache_data(show_spinner=False, max_entries=32)
+def attention_rollout(nama, kunci, _img):
     model, info = muat_model(nama)
-    _, x = preprocess(img, info)
-    maps, hooks = [], []
-    try:
-        for blk in model.blocks:
-            blk.attn.fused_attn = False  # supaya matriks attention bisa diambil
-            hooks.append(blk.attn.attn_drop.register_forward_hook(lambda m, i, o: maps.append(o.detach())))
-        with torch.no_grad():
-            model(x)
-    finally:
-        for h in hooks:
-            h.remove()
+    _, x = preprocess(_img, info)
+    maps, hooks, asli = [], [], []
+    with KUNCI_MODEL:
+        try:
+            for blk in model.blocks:
+                asli.append((blk.attn, getattr(blk.attn, "fused_attn", None)))
+                blk.attn.fused_attn = False  # supaya matriks attention bisa diambil
+                hooks.append(blk.attn.attn_drop.register_forward_hook(lambda m, i, o: maps.append(o.detach())))
+            with torch.no_grad():
+                model(x)
+        finally:
+            for h in hooks:
+                h.remove()
+            for attn, nilai in asli:  # kembalikan, supaya prediksi biasa tetap memakai jalur cepat
+                if nilai is not None:
+                    attn.fused_attn = nilai
+    if not maps:
+        return None
 
     eye = torch.eye(maps[0].shape[-1])
     r = eye
@@ -127,7 +167,7 @@ def hasil_test():
     for n, (_, k) in NAMA_MODEL.items():
         berkas = "ViT" if k == "vit" else "ResNet50"
         lap = baca_csv(f"laporan_{berkas}.csv", index_col=0)
-        if ringkas is None or lap is None:
+        if ringkas is None or lap is None or "model" not in ringkas or berkas not in set(ringkas["model"]):
             continue
         data[n] = {"ringkas": ringkas.set_index("model").loc[berkas], "kelas": lap.reindex(CLASSES),
                    "cm": baca_csv(f"cm_{berkas}.csv", index_col=0), "berkas": berkas}
@@ -244,6 +284,11 @@ CSS = """
 .info-side .judul { font-size: .7rem; font-weight: 600; letter-spacing: .09em; text-transform: uppercase; color: #94A3B8; margin-bottom: .2rem; }
 .info-side .titik { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 8px; }
 
+/* widget di sidebar gelap (slider, toggle) */
+[data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3, [data-testid="stSidebar"] label,
+[data-testid="stSidebar"] [data-testid="stWidgetLabel"] p, [data-testid="stSidebar"] [data-testid="stSliderTickBarMin"],
+[data-testid="stSidebar"] [data-testid="stSliderTickBarMax"] { color: #E2E8F0 !important; }
+
 /* kartu jenis */
 .jenis .nama { display: flex; align-items: center; gap: .5rem; font-size: 1.1rem; font-weight: 600; line-height: 1.3; margin-top: .2rem; }
 .jenis .nama i, .putusan .nama i, .kartu-model h3 i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--w); flex: none; }
@@ -321,8 +366,8 @@ def halaman_beranda():
     bagian("Ringkasan", "Hasil kedua model pada foto test, yaitu foto yang tidak dipakai saat training.")
     if data:
         kolom = st.columns(len(data) + 1)
+        total = max(int(next(iter(data.values()))["kelas"]["support"].fillna(0).sum()), 1)
         for col, (nama, d) in zip(kolom, data.items()):
-            total = int(d["kelas"]["support"].sum())
             benar = round(float(d["ringkas"]["test"]) * total)
             col.metric(f"Akurasi {nama}", f"{benar / total:.2%}", border=True)
             col.caption(f"{benar} dari {total} foto dijawab benar.")
@@ -361,9 +406,18 @@ def halaman_beranda():
 def halaman_uji():
     kepala("Uji foto", "Unggah foto satu ikan, atau ambil langsung dengan kamera. "
            "Hasil terbaik didapat jika ikan terlihat utuh dan memenuhi gambar.")
-    tersedia = [n for n in NAMA_MODEL if model_tersedia(n)]
+    tersedia = []
+    for n in NAMA_MODEL:
+        if not model_tersedia(n):
+            continue
+        try:
+            muat_model(n)
+            tersedia.append(n)
+        except Exception as e:  # satu model gagal tidak boleh mematikan seluruh halaman
+            st.warning(f"Model {n} tidak bisa dimuat: {e}")
     if not tersedia:
-        st.error(f"File model belum ada. Taruh file .pth di folder: {MODEL_DIR}")
+        st.error(f"Tidak ada model yang bisa dipakai. Taruh file .pt di folder {MODEL_DIR} "
+                 "atau periksa MODEL_URL di app.py.")
         return
 
     with st.sidebar:
@@ -388,8 +442,10 @@ def halaman_uji():
     bagian("2. Hasil identifikasi", f"{len(files)} foto diproses.")
     rekap = []
     for i, f in enumerate(files):
+        data_foto = f.getvalue()
+        kunci = kunci_foto(data_foto)
         try:
-            img = buka_gambar(f)
+            img = buka_gambar(io.BytesIO(data_foto))
         except (OSError, MemoryError, Image.DecompressionBombError):
             st.warning(f"{getattr(f, 'name', 'Foto')} tidak bisa dibaca sebagai gambar.")
             continue
@@ -400,7 +456,7 @@ def halaman_uji():
             kiri.image(img, caption=nama_file, width="stretch")
             jawaban, baris = {}, {"foto": nama_file}
             for col, nama in zip(kanan.columns(len(tersedia)), tersedia):
-                prob = prediksi(nama, img)
+                prob = prediksi(nama, kunci, img)
                 k = int(prob.argmax())
                 jawaban[nama] = (CLASSES[k], float(prob[k]))
                 baris[nama], baris[f"keyakinan {nama}"] = CLASSES[k], round(float(prob[k]), 4)
@@ -422,8 +478,12 @@ def halaman_uji():
             with st.expander("Lihat cara model membaca foto ini"):
                 gambar = [(img, "Foto asli"), (padded, "Masukan model")]
                 if pakai_rollout and "ViT-S/16" in tersedia:
-                    heat = attention_rollout("ViT-S/16", img)
-                    gambar.append((overlay(padded, heat), "Perhatian ViT"))
+                    try:
+                        heat = attention_rollout("ViT-S/16", kunci, img)
+                    except Exception:
+                        heat = None
+                    if heat is not None:
+                        gambar.append((overlay(padded, heat), "Perhatian ViT"))
                 for col, (g, judul) in zip(st.columns(len(gambar)), gambar):
                     col.image(g, caption=judul, width="stretch")
                 if len(gambar) == 3:
@@ -450,8 +510,9 @@ def halaman_performa():
         kolom[i * 2 + 1].metric(f"F1 rata-rata {nama}", f"{d['ringkas']['macro_F1']:.2%}", border=True)
 
     tabel = pd.DataFrame({nama: d["ringkas"] for nama, d in data.items()}).T
-    tabel = tabel[["train", "val", "test", "test_sendiri", "test_online"]].astype(float)
-    tabel.columns = ["Training", "Validation", "Test", "Test foto sendiri", "Test foto online"]
+    nama_kolom = {"train": "Training", "val": "Validation", "test": "Test",
+                  "test_sendiri": "Test foto sendiri", "test_online": "Test foto online"}
+    tabel = tabel[[k for k in nama_kolom if k in tabel.columns]].astype(float).rename(columns=nama_kolom)
     st.dataframe(tabel.style.format("{:.2%}"), width="stretch")
 
     banding = pd.concat([pd.DataFrame({"Recall": d["kelas"]["recall"].values, "Model": n, "Jenis": CLASSES})
@@ -556,7 +617,7 @@ def halaman_metode():
         st.dataframe(split, hide_index=True, width="stretch")
 
 
-st.set_page_config(page_title="Identifikasi Ikan", layout="wide")
+st.set_page_config(page_title="Identifikasi Ikan", page_icon="🐟", layout="wide")
 st.html(CSS)
 
 with st.sidebar:
