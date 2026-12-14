@@ -1,0 +1,14 @@
+{
+  "classes": [
+    "Cakalang",
+    "Layang",
+    "Ruma-Ruma"
+  ],
+  "image_size": 224,
+  "pad_size": 256,
+  "pad_fill": [
+    128,
+    128,
+    128
+  ]
+}

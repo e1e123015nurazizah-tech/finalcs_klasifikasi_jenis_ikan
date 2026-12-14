@@ -1,0 +1,10 @@
+streamlit>=1.50
+torch>=2.2
+torchvision>=0.17
+numpy
+pandas
+plotly
+matplotlib>=3.6
+Pillow
+jinja2
+timm>=1.0
